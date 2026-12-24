@@ -41,18 +41,22 @@ class Frontend {
 	private ?array $rules = null;
 
 	/**
-	 * Request-level cache of role-adjusted prices used by the price filter.
+	 * Request-level cache of the price-filter data for the current visitor.
 	 *
 	 * @var array|null
 	 */
-	private ?array $role_price_map = null;
+	private ?array $price_filter_data = null;
 
 	/**
-	 * Request-level cache of the raw price bounds used by the price filter widget.
+	 * When true, every instance calculates prices as if the cart were empty.
 	 *
-	 * @var array|null
+	 * Set only while the shared price-filter cache is being built, so the cached data
+	 * never depends on one visitor's cart. Static because product prices are filtered
+	 * by the instance registered on the WooCommerce hooks, not by the one building the cache.
+	 *
+	 * @var bool
 	 */
-	private ?array $price_bounds = null;
+	private static bool $ignore_cart_qty = false;
 
 	/**
 	 * Return rules, fetching from DB only once per request.
@@ -534,6 +538,10 @@ class Frontend {
 			Settings::get( 'multipliersEnabled' ),
 			get_option( 'pbur_rules_version', 0 ),
 		);
+		if ( self::$ignore_cart_qty ) {
+			// Keep WooCommerce's variation price cache for the empty-cart build separate.
+			$price_hash['alg_user_role'][] = 'pbur_ignore_cart_qty';
+		}
 		return $price_hash;
 	}
 
@@ -923,9 +931,10 @@ class Frontend {
 		$max_price = ! empty( $_GET['max_price'] ) ? sanitize_text_field( wp_unslash( $_GET['max_price'] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification
 
 		$new_ids = array();
-		// The role price list is cached (see get_role_price_map()) so visitors cannot force
+		// Prices are cached per role (see get_price_filter_data()) so visitors cannot force
 		// a full catalogue load on every request by changing min_price / max_price.
-		foreach ( $this->get_role_price_map() as $product_id => $price_new ) {
+		foreach ( $this->get_price_filter_data() as $product_id => $prices ) {
+			$price_new = $prices[0];
 			if ( $price_new >= $min_price && $price_new <= $max_price ) {
 				$new_ids[] = $product_id;
 			}
@@ -1016,88 +1025,105 @@ class Frontend {
 	}
 
 	/**
-	 * Lowest and highest catalogue prices (variable products use their min / max variation price).
-	 *
-	 * The result is cached per role in a transient that is invalidated whenever products
-	 * or the plugin settings / rules change.
+	 * Lowest and highest catalogue prices for the current visitor (variable products use
+	 * their min / max variation price), as used by the price filter widget.
 	 *
 	 * @return array{min: mixed, max: mixed} Prices, or null when no product has a price.
 	 * @since 2.1.1
 	 */
 	private function get_price_bounds(): array {
-		if ( null !== $this->price_bounds ) {
-			return $this->price_bounds;
-		}
-
-		// Prices returned by get_price() are already role-adjusted, so the bounds are per role.
-		$cache_key = $this->get_price_filter_cache_key( 'bounds', true );
-		$bounds    = get_transient( $cache_key );
-
-		if ( ! is_array( $bounds ) || ! array_key_exists( 'min', $bounds ) || ! array_key_exists( 'max', $bounds ) ) {
-			$min_prices = array();
-			$max_prices = array();
-			foreach ( $this->get_all_product_ids() as $product_id ) {
-				$product = wc_get_product( $product_id );
-				if ( ! $product ) {
-					continue;
-				}
-				if ( $product->is_type( 'variable' ) ) {
-					$min = $product->get_variation_price( 'min' );
-					$max = $product->get_variation_price( 'max' );
-				} else {
-					$min = $product->get_price();
-					$max = $min;
-				}
-				if ( '' !== $min ) {
-					$min_prices[] = $min;
-				}
-				if ( '' !== $max ) {
-					$max_prices[] = $max;
-				}
+		$min_prices = array();
+		$max_prices = array();
+		foreach ( $this->get_price_filter_data() as $prices ) {
+			if ( '' !== $prices[1] ) {
+				$min_prices[] = $prices[1];
 			}
-			$bounds = array(
-				'min' => empty( $min_prices ) ? null : min( $min_prices ),
-				'max' => empty( $max_prices ) ? null : max( $max_prices ),
-			);
-			set_transient( $cache_key, $bounds, HOUR_IN_SECONDS );
+			if ( '' !== $prices[2] ) {
+				$max_prices[] = $prices[2];
+			}
 		}
-
-		$this->price_bounds = $bounds;
-		return $bounds;
+		return array(
+			'min' => empty( $min_prices ) ? null : min( $min_prices ),
+			'max' => empty( $max_prices ) ? null : max( $max_prices ),
+		);
 	}
 
 	/**
-	 * Role-adjusted price of every product for the current visitor, keyed by product ID.
+	 * Price-filter data for every product for the current visitor, keyed by product ID.
 	 *
-	 * Cached in a transient per role (and per cart quantities when a rule uses quantity
-	 * ranges), so the catalogue is walked at most once per cache period instead of on
-	 * every filtered shop request.
+	 * Each entry is a list (kept short to keep the cache small): the role-adjusted price
+	 * used by the filter, then the min and max prices used by the widget bounds.
 	 *
-	 * @return array<int, mixed>
+	 * The catalogue-wide data is built once per role and cached in a transient, always
+	 * as if the cart were empty, so there is one cache entry per role however many
+	 * carts visitors create. When a rule uses cart quantity ranges, only the products
+	 * in the visitor's own cart are then recalculated live and laid over the cached data,
+	 * which gives the same result as calculating every product with the real cart.
+	 *
+	 * @return array<int, array{0: mixed, 1: mixed, 2: mixed}>
 	 * @since 2.1.1
 	 */
-	private function get_role_price_map(): array {
-		if ( null !== $this->role_price_map ) {
-			return $this->role_price_map;
+	private function get_price_filter_data(): array {
+		if ( null !== $this->price_filter_data ) {
+			return $this->price_filter_data;
 		}
 
-		$cache_key = $this->get_price_filter_cache_key( 'roleprices', true );
-		$map       = get_transient( $cache_key );
+		$cache_key = $this->get_price_filter_cache_key();
+		$data      = get_transient( $cache_key );
 
-		if ( ! is_array( $map ) ) {
-			$map = array();
-			foreach ( $this->get_all_product_ids() as $product_id ) {
-				$product = wc_get_product( $product_id );
-				if ( ! $product ) {
+		if ( ! is_array( $data ) ) {
+			$data                  = array();
+			self::$ignore_cart_qty = true;
+			try {
+				foreach ( $this->get_all_product_ids() as $product_id ) {
+					$product = wc_get_product( $product_id );
+					if ( $product ) {
+						$data[ $product_id ] = $this->get_product_filter_prices( $product );
+					}
+				}
+			} finally {
+				self::$ignore_cart_qty = false;
+			}
+			set_transient( $cache_key, $data, HOUR_IN_SECONDS );
+		}
+
+		if ( $this->rules_use_qty_ranges() ) {
+			foreach ( $this->get_cart_product_ids() as $product_id ) {
+				if ( ! isset( $data[ $product_id ] ) ) {
 					continue;
 				}
-				$map[ $product_id ] = $this->change_price_by_role( $product->get_price(), $product );
+				$product = wc_get_product( $product_id );
+				if ( $product ) {
+					$data[ $product_id ] = $this->get_product_filter_prices( $product );
+				}
 			}
-			set_transient( $cache_key, $map, HOUR_IN_SECONDS );
 		}
 
-		$this->role_price_map = $map;
-		return $map;
+		$this->price_filter_data = $data;
+		return $data;
+	}
+
+	/**
+	 * Price-filter prices for one product.
+	 *
+	 * @param \WC_Product $product Product.
+	 * @return array{0: mixed, 1: mixed, 2: mixed} Role price, min price, max price.
+	 * @since 2.1.1
+	 */
+	private function get_product_filter_prices( \WC_Product $product ): array {
+		if ( $product->is_type( 'variable' ) ) {
+			$min = $product->get_variation_price( 'min' );
+			$max = $product->get_variation_price( 'max' );
+		} else {
+			$min = $product->get_price();
+			$max = $min;
+		}
+
+		return array(
+			$this->change_price_by_role( $product->get_price(), $product ),
+			$min,
+			$max,
+		);
 	}
 
 	/**
@@ -1119,36 +1145,29 @@ class Frontend {
 	}
 
 	/**
-	 * Build the transient key for price-filter caches.
+	 * Build the transient key for the price-filter cache.
 	 *
 	 * The key changes when products change (WooCommerce product transient version), when
-	 * role price meta changes (own version, see bump_price_filter_cache_version()), when
-	 * the plugin settings or rules change, or when the currency changes. For role prices
-	 * it also includes the role and, only if a rule uses quantity ranges, the cart quantities.
+	 * role price meta changes (own version, see maybe_bump_price_filter_cache_version()),
+	 * when the plugin settings or rules change, or when the currency changes. It includes
+	 * the visitor's role but never anything from the cart, so the number of entries is
+	 * limited by the number of roles (and currencies).
 	 *
-	 * @param string $type          Cache type.
-	 * @param bool   $role_specific Whether the cached data depends on the visitor's role.
 	 * @return string
 	 * @since 2.1.1
 	 */
-	private function get_price_filter_cache_key( string $type, bool $role_specific ): string {
+	private function get_price_filter_cache_key(): string {
 		$parts = array(
-			$type,
+			'pricedata',
 			\WC_Cache_Helper::get_transient_version( 'product' ),
 			\WC_Cache_Helper::get_transient_version( 'pbur_price_filter' ),
 			md5( maybe_serialize( get_option( \Tyche\PBUR\Api\Settings::OPTION_KEY ) ) ),
 			md5( maybe_serialize( $this->get_rules() ) ),
 			get_woocommerce_currency(),
+			Utils::get_current_user_role(),
 		);
 
-		if ( $role_specific ) {
-			$parts[] = Utils::get_current_user_role();
-			if ( $this->rules_use_qty_ranges() ) {
-				$parts[] = md5( maybe_serialize( $this->get_cart_quantities() ) );
-			}
-		}
-
-		$parts = apply_filters( 'pbur_price_filter_cache_key_parts', $parts, $type );
+		$parts = apply_filters( 'pbur_price_filter_cache_key_parts', $parts );
 
 		return 'pbur_pf_' . md5( implode( '|', array_map( 'strval', $parts ) ) );
 	}
@@ -1171,22 +1190,23 @@ class Frontend {
 	}
 
 	/**
-	 * Cart quantities keyed by product / variation ID, for cache keys.
+	 * Top-level product IDs of the items in the visitor's cart.
 	 *
-	 * @return array<string, int>
+	 * Cart quantity rules are matched on the parent product ID, so a variation in the
+	 * cart affects its parent's entry.
+	 *
+	 * @return int[]
 	 * @since 2.1.1
 	 */
-	private function get_cart_quantities(): array {
-		$quantities = array();
+	private function get_cart_product_ids(): array {
+		$ids = array();
 		if ( ! WC()->cart ) {
-			return $quantities;
+			return $ids;
 		}
 		foreach ( WC()->cart->get_cart() as $cart_item ) {
-			$key                = (int) $cart_item['product_id'] . ':' . (int) ( $cart_item['variation_id'] ?? 0 );
-			$quantities[ $key ] = ( $quantities[ $key ] ?? 0 ) + (int) $cart_item['quantity'];
+			$ids[] = (int) $cart_item['product_id'];
 		}
-		ksort( $quantities );
-		return $quantities;
+		return array_values( array_unique( $ids ) );
 	}
 
 	/**
@@ -1473,7 +1493,7 @@ class Frontend {
 	 */
 	private function get_cart_qty( int $product_id ): int {
 		$cart_qty = 0;
-		if ( ! WC()->cart ) {
+		if ( self::$ignore_cart_qty || ! WC()->cart ) {
 			return $cart_qty;
 		}
 		foreach ( WC()->cart->get_cart() as $cart_item ) {
