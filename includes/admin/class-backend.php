@@ -173,11 +173,13 @@ class Backend {
 			wp_die( -1, 403 );
 		}
 
-		$order_id = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0;
+		$order    = $this->get_authorized_order_from_request();
 		$checkbox = isset( $_POST['pbur_check'] ) ? sanitize_key( wp_unslash( $_POST['pbur_check'] ) ) : '';
 		$role     = isset( $_POST['admin_choice'] ) ? sanitize_key( wp_unslash( $_POST['admin_choice'] ) ) : '';
+		if ( '' !== $role && ! $this->is_valid_order_role( $role ) ) {
+			wp_die( -1, 400 );
+		}
 
-		$order = wc_get_order( $order_id );
 		if ( $order ) {
 			$this->save_order_meta(
 				$order,
@@ -204,18 +206,23 @@ class Backend {
 			wp_die( -1, 403 );
 		}
 
-		$order_id = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0;
+		$order    = $this->get_authorized_order_from_request();
 		$checkbox = isset( $_POST['pbur_check'] ) ? sanitize_key( wp_unslash( $_POST['pbur_check'] ) ) : '';
 		$role     = '';
+		$user_id  = isset( $_POST['user_id'] ) ? absint( $_POST['user_id'] ) : 0;
 
-		if ( isset( $_POST['user_id'] ) ) {
-			$user_data = get_userdata( absint( $_POST['user_id'] ) );
+		if ( $user_id ) {
+			// Only reveal the role of users the current user is already allowed to see:
+			// anyone who can list users, or users they can edit (WooCommerce limits Shop Managers to customers).
+			if ( ! current_user_can( 'list_users' ) && ! current_user_can( 'edit_user', $user_id ) ) {
+				wp_die( -1, 403 );
+			}
+			$user_data = get_userdata( $user_id );
 			if ( $user_data && ! empty( $user_data->roles ) ) {
 				$role = $user_data->roles[0];
 			}
 		}
 
-		$order = wc_get_order( $order_id );
 		if ( $order ) {
 			$this->save_order_meta(
 				$order,
@@ -244,14 +251,106 @@ class Backend {
 			wp_die( -1, 403 );
 		}
 
-		$order_id = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0;
+		$order    = $this->get_authorized_order_from_request();
 		$checkbox = isset( $_POST['pbur_check'] ) ? sanitize_key( wp_unslash( $_POST['pbur_check'] ) ) : '';
 
-		$order = wc_get_order( $order_id );
 		if ( $order ) {
 			$this->save_order_meta( $order, array( self::META_CHECKBOX => $checkbox ) );
 		}
 		wp_die();
+	}
+
+	/**
+	 * Load the order named in $_POST['order_id'] and make sure the current user may edit it.
+	 *
+	 * Callers must verify the AJAX nonce first. Returns null when no valid order ID was sent
+	 * (the handlers then skip saving, as before). Ends the request with 403 when the user
+	 * cannot edit this specific order.
+	 *
+	 * @return \WC_Order|null
+	 * @since 2.1.1
+	 */
+	private function get_authorized_order_from_request() {
+		$order_id = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified by the calling AJAX handler.
+		if ( ! $order_id ) {
+			return null;
+		}
+
+		$order = wc_get_order( $order_id );
+		if ( ! $order instanceof \WC_Order ) {
+			return null;
+		}
+
+		if ( ! $this->current_user_can_edit_order( $order ) ) {
+			wp_die( -1, 403 );
+		}
+
+		return $order;
+	}
+
+	/**
+	 * Check the per-order edit capability, with a fallback for older WooCommerce + HPOS.
+	 *
+	 * WooCommerce only maps `edit_shop_order` for HPOS orders (with sync off) from 10.7.
+	 * On older versions with HPOS the per-order check can wrongly fail for Shop Managers,
+	 * so the general `edit_shop_orders` capability is used there instead.
+	 *
+	 * @param \WC_Order $order Order object.
+	 * @return bool
+	 * @since 2.1.1
+	 */
+	private function current_user_can_edit_order( \WC_Order $order ): bool {
+		if ( current_user_can( 'edit_shop_order', $order->get_id() ) ) { // phpcs:ignore WordPress.WP.Capabilities.Unknown
+			return true;
+		}
+
+		if ( Utils::is_hpos_enabled() && defined( 'WC_VERSION' ) && version_compare( WC_VERSION, '10.7.0', '<' ) ) {
+			return current_user_can( 'edit_shop_orders' ); // phpcs:ignore WordPress.WP.Capabilities.Unknown
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a role slug can be stored on an order / used for order pricing.
+	 *
+	 * @param string $role Role slug.
+	 * @return bool
+	 * @since 2.1.1
+	 */
+	private function is_valid_order_role( string $role ): bool {
+		if ( 'not_selected' === $role || 'guest' === $role ) {
+			return true;
+		}
+		return '' !== $role && wp_roles()->is_role( $role );
+	}
+
+	/**
+	 * Whether the current request is WooCommerce's own admin "Recalculate" request for this order.
+	 *
+	 * Only then may the pbur_check / pbur_role values injected by admin-order-role.js be trusted.
+	 *
+	 * @param \WC_Order $order Order being recalculated.
+	 * @return bool
+	 * @since 2.1.1
+	 */
+	private function is_trusted_admin_recalc_request( \WC_Order $order ): bool {
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- The nonce is verified below.
+		if ( ! wp_doing_ajax() || ! isset( $_POST['action'], $_POST['order_id'], $_POST['pbur_check'], $_POST['pbur_role'] ) ) {
+			return false;
+		}
+		if ( 'woocommerce_calc_line_taxes' !== sanitize_key( wp_unslash( $_POST['action'] ) ) ) {
+			return false;
+		}
+		if ( absint( $_POST['order_id'] ) !== (int) $order->get_id() ) {
+			return false;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+		if ( false === check_ajax_referer( 'calc-totals', 'security', false ) ) {
+			return false;
+		}
+
+		return $this->current_user_can_edit_order( $order );
 	}
 
 	/**
@@ -274,13 +373,18 @@ class Backend {
 			return;
 		}
 
+		$role = sanitize_key( wp_unslash( $_POST['alg_wc_pbur_select_role'] ) );
+		if ( '' !== $role && ! $this->is_valid_order_role( $role ) ) {
+			return;
+		}
+
 		$order = wc_get_order( $order_id );
 		if ( $order ) {
 			$this->save_order_meta(
 				$order,
 				array(
 					self::META_CHECKBOX   => sanitize_key( wp_unslash( $_POST['checkbox_pbur'] ) ),
-					self::META_ORDER_ROLE => sanitize_key( wp_unslash( $_POST['alg_wc_pbur_select_role'] ) ),
+					self::META_ORDER_ROLE => $role,
 				)
 			);
 		}
@@ -358,13 +462,15 @@ class Backend {
 		// Prefer values injected by our JS into the Recalculate POST data.
 		// Avoids a race condition with the separate role-save AJAX and works in WP 7+
 		// where the meta box DOM may be isolated from the enqueued script frame.
-		// WooCommerce already verified the calc-totals nonce before this point.
-		if ( // phpcs:ignore WordPress.Security.NonceVerification.Missing
-			defined( 'DOING_AJAX' ) && DOING_AJAX
-			&& isset( $_POST['pbur_check'], $_POST['pbur_role'] ) // phpcs:ignore WordPress.Security.NonceVerification.Missing
-		) {
-			$checkbox = sanitize_key( wp_unslash( $_POST['pbur_check'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
-			$role     = sanitize_key( wp_unslash( $_POST['pbur_role'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		// The request values are trusted only inside WooCommerce's admin Recalculate request,
+		// after its nonce and the user's right to edit this order are checked. Any other
+		// request (front end, gateways, other AJAX) uses the role saved on the order.
+		if ( $this->is_trusted_admin_recalc_request( $order ) ) {
+			$checkbox = sanitize_key( wp_unslash( $_POST['pbur_check'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified in is_trusted_admin_recalc_request().
+			$role     = sanitize_key( wp_unslash( $_POST['pbur_role'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified in is_trusted_admin_recalc_request().
+			if ( ! $this->is_valid_order_role( $role ) ) {
+				return;
+			}
 		} else {
 			$checkbox = $order->get_meta( self::META_CHECKBOX, true );
 			$role     = $order->get_meta( self::META_ORDER_ROLE, true );

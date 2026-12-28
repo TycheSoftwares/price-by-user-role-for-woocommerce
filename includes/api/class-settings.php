@@ -84,10 +84,21 @@ class Settings extends \Tyche\PBUR\Api\Api {
 				array(
 					'methods'             => 'POST',
 					'callback'            => array( __CLASS__, 'reset_tracking' ),
-					'permission_callback' => array( __CLASS__, 'permissions' ),
+					// Tracking consent is a site-owner decision, so only administrators may reset it.
+					'permission_callback' => array( __CLASS__, 'tracking_permissions' ),
 				),
 			)
 		);
+	}
+
+	/**
+	 * Permission check for changing usage-tracking consent.
+	 *
+	 * @return bool
+	 * @since 2.1.1
+	 */
+	public static function tracking_permissions() {
+		return current_user_can( 'manage_options' );
 	}
 
 	/**

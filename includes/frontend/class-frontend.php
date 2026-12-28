@@ -41,6 +41,24 @@ class Frontend {
 	private ?array $rules = null;
 
 	/**
+	 * Request-level cache of the price-filter data for the current visitor.
+	 *
+	 * @var array|null
+	 */
+	private ?array $price_filter_data = null;
+
+	/**
+	 * When true, every instance calculates prices as if the cart were empty.
+	 *
+	 * Set only while the shared price-filter cache is being built, so the cached data
+	 * never depends on one visitor's cart. Static because product prices are filtered
+	 * by the instance registered on the WooCommerce hooks, not by the one building the cache.
+	 *
+	 * @var bool
+	 */
+	private static bool $ignore_cart_qty = false;
+
+	/**
 	 * Return rules, fetching from DB only once per request.
 	 *
 	 * @return array
@@ -60,6 +78,11 @@ class Frontend {
 	 */
 	public function __construct() {
 		add_action( 'wp_loaded', array( $this, 'load_hooks' ) );
+
+		// Keep the price-filter cache in step with per-product role price meta (saved in wp-admin too).
+		foreach ( array( 'added_post_meta', 'updated_post_meta', 'deleted_post_meta' ) as $meta_hook ) {
+			add_action( $meta_hook, array( $this, 'maybe_bump_price_filter_cache_version' ), 10, 3 );
+		}
 	}
 
 	/**
@@ -75,7 +98,7 @@ class Frontend {
 			return;
 		}
 
-		if ( Settings::get( 'disableForBots' ) && Utils::is_bot() ) {
+		if ( $this->skip_pricing_for_bot() ) {
 			return;
 		}
 
@@ -85,6 +108,51 @@ class Frontend {
 
 		// WooCommerce Product Table plugin integration (runs in both admin and frontend).
 		add_filter( 'wc_product_table_data_price', array( $this, 'prices_in_product_table' ), 10, 2 );
+	}
+
+	/**
+	 * Whether role pricing should be skipped for this request because of the "Disable for bots" setting.
+	 *
+	 * The User-Agent header is set by the client, so it must never decide what a shopper pays.
+	 * The exemption is therefore limited to read-only catalogue views: logged-out GET/HEAD
+	 * requests that are not AJAX or REST, do not add to the cart, and have no cart session.
+	 * Any request that can create or change a cart or order always gets role pricing.
+	 *
+	 * @return bool
+	 * @since 2.1.1
+	 */
+	private function skip_pricing_for_bot(): bool {
+		if ( ! Settings::get( 'disableForBots' ) || ! Utils::is_bot() ) {
+			return false;
+		}
+
+		if ( is_user_logged_in() || wp_doing_ajax() || wp_doing_cron() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : 'GET';
+		if ( 'GET' !== $method && 'HEAD' !== $method ) {
+			return false;
+		}
+
+		// REST_REQUEST is not defined yet at wp_loaded, so detect REST URLs directly.
+		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
+		if ( isset( $_GET['rest_route'] ) || false !== strpos( $request_uri, '/' . rest_get_url_prefix() . '/' ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			return false;
+		}
+
+		if ( isset( $_REQUEST['add-to-cart'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			return false;
+		}
+
+		// A WooCommerce session or cart cookie means this visitor may already have a cart.
+		foreach ( array_keys( $_COOKIE ) as $cookie_name ) {
+			if ( 0 === strpos( $cookie_name, 'wp_woocommerce_session_' ) || 0 === strpos( $cookie_name, 'woocommerce_items_in_cart' ) || 0 === strpos( $cookie_name, 'woocommerce_cart_hash' ) ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	// -------------------------------------------------------------------------
@@ -470,6 +538,10 @@ class Frontend {
 			Settings::get( 'multipliersEnabled' ),
 			get_option( 'pbur_rules_version', 0 ),
 		);
+		if ( self::$ignore_cart_qty ) {
+			// Keep WooCommerce's variation price cache for the empty-cart build separate.
+			$price_hash['alg_user_role'][] = 'pbur_ignore_cart_qty';
+		}
 		return $price_hash;
 	}
 
@@ -859,15 +931,10 @@ class Frontend {
 		$max_price = ! empty( $_GET['max_price'] ) ? sanitize_text_field( wp_unslash( $_GET['max_price'] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification
 
 		$new_ids = array();
-		foreach ( wc_get_products(
-			array(
-				'return' => 'ids',
-				'limit'  => -1,
-			)
-		) as $product_id ) {
-			$product   = wc_get_product( $product_id );
-			$price     = $product->get_price();
-			$price_new = $this->change_price_by_role( $price, $product );
+		// Prices are cached per role (see get_price_filter_data()) so visitors cannot force
+		// a full catalogue load on every request by changing min_price / max_price.
+		foreach ( $this->get_price_filter_data() as $product_id => $prices ) {
+			$price_new = $prices[0];
 			if ( $price_new >= $min_price && $price_new <= $max_price ) {
 				$new_ids[] = $product_id;
 			}
@@ -946,28 +1013,215 @@ class Frontend {
 	 * @since 2.0
 	 */
 	private function get_price_bound( string $type ): float {
-		$prices = array();
-		foreach ( wc_get_products(
-			array(
-				'return' => 'ids',
-				'limit'  => -1,
-			)
-		) as $product_id ) {
-			$product = wc_get_product( $product_id );
-			$price   = $product->is_type( 'variable' )
-				? $product->get_variation_price( 'max' === $type ? 'max' : 'min' )
-				: $product->get_price();
-			if ( '' !== $price ) {
-				$prices[] = $price;
-			}
-		}
-		if ( empty( $prices ) ) {
+		$bounds = $this->get_price_bounds();
+		$price  = 'max' === $type ? $bounds['max'] : $bounds['min'];
+		if ( null === $price ) {
 			return 0.0;
 		}
 		$steps = max( (int) apply_filters( 'woocommerce_price_filter_widget_step', 10 ), 1 );
 		return 'max' === $type
-			? ceil( max( $prices ) / $steps ) * $steps
-			: floor( min( $prices ) / $steps ) * $steps;
+			? ceil( $price / $steps ) * $steps
+			: floor( $price / $steps ) * $steps;
+	}
+
+	/**
+	 * Lowest and highest catalogue prices for the current visitor (variable products use
+	 * their min / max variation price), as used by the price filter widget.
+	 *
+	 * @return array{min: mixed, max: mixed} Prices, or null when no product has a price.
+	 * @since 2.1.1
+	 */
+	private function get_price_bounds(): array {
+		$min_prices = array();
+		$max_prices = array();
+		foreach ( $this->get_price_filter_data() as $prices ) {
+			if ( '' !== $prices[1] ) {
+				$min_prices[] = $prices[1];
+			}
+			if ( '' !== $prices[2] ) {
+				$max_prices[] = $prices[2];
+			}
+		}
+		return array(
+			'min' => empty( $min_prices ) ? null : min( $min_prices ),
+			'max' => empty( $max_prices ) ? null : max( $max_prices ),
+		);
+	}
+
+	/**
+	 * Price-filter data for every product for the current visitor, keyed by product ID.
+	 *
+	 * Each entry is a list (kept short to keep the cache small): the role-adjusted price
+	 * used by the filter, then the min and max prices used by the widget bounds.
+	 *
+	 * The catalogue-wide data is built once per role and cached in a transient, always
+	 * as if the cart were empty, so there is one cache entry per role however many
+	 * carts visitors create. When a rule uses cart quantity ranges, only the products
+	 * in the visitor's own cart are then recalculated live and laid over the cached data,
+	 * which gives the same result as calculating every product with the real cart.
+	 *
+	 * @return array<int, array{0: mixed, 1: mixed, 2: mixed}>
+	 * @since 2.1.1
+	 */
+	private function get_price_filter_data(): array {
+		if ( null !== $this->price_filter_data ) {
+			return $this->price_filter_data;
+		}
+
+		$cache_key = $this->get_price_filter_cache_key();
+		$data      = get_transient( $cache_key );
+
+		if ( ! is_array( $data ) ) {
+			$data                  = array();
+			self::$ignore_cart_qty = true;
+			try {
+				foreach ( $this->get_all_product_ids() as $product_id ) {
+					$product = wc_get_product( $product_id );
+					if ( $product ) {
+						$data[ $product_id ] = $this->get_product_filter_prices( $product );
+					}
+				}
+			} finally {
+				self::$ignore_cart_qty = false;
+			}
+			set_transient( $cache_key, $data, HOUR_IN_SECONDS );
+		}
+
+		if ( $this->rules_use_qty_ranges() ) {
+			foreach ( $this->get_cart_product_ids() as $product_id ) {
+				if ( ! isset( $data[ $product_id ] ) ) {
+					continue;
+				}
+				$product = wc_get_product( $product_id );
+				if ( $product ) {
+					$data[ $product_id ] = $this->get_product_filter_prices( $product );
+				}
+			}
+		}
+
+		$this->price_filter_data = $data;
+		return $data;
+	}
+
+	/**
+	 * Price-filter prices for one product.
+	 *
+	 * @param \WC_Product $product Product.
+	 * @return array{0: mixed, 1: mixed, 2: mixed} Role price, min price, max price.
+	 * @since 2.1.1
+	 */
+	private function get_product_filter_prices( \WC_Product $product ): array {
+		if ( $product->is_type( 'variable' ) ) {
+			$min = $product->get_variation_price( 'min' );
+			$max = $product->get_variation_price( 'max' );
+		} else {
+			$min = $product->get_price();
+			$max = $min;
+		}
+
+		return array(
+			$this->change_price_by_role( $product->get_price(), $product ),
+			$min,
+			$max,
+		);
+	}
+
+	/**
+	 * IDs of all products, as used by the price filter.
+	 *
+	 * @return int[]
+	 * @since 2.1.1
+	 */
+	private function get_all_product_ids(): array {
+		return array_map(
+			'intval',
+			wc_get_products(
+				array(
+					'return' => 'ids',
+					'limit'  => -1,
+				)
+			)
+		);
+	}
+
+	/**
+	 * Build the transient key for the price-filter cache.
+	 *
+	 * The key changes when products change (WooCommerce product transient version), when
+	 * role price meta changes (own version, see maybe_bump_price_filter_cache_version()),
+	 * when the plugin settings or rules change, or when the currency changes. It includes
+	 * the visitor's role but never anything from the cart, so the number of entries is
+	 * limited by the number of roles (and currencies).
+	 *
+	 * @return string
+	 * @since 2.1.1
+	 */
+	private function get_price_filter_cache_key(): string {
+		$parts = array(
+			'pricedata',
+			\WC_Cache_Helper::get_transient_version( 'product' ),
+			\WC_Cache_Helper::get_transient_version( 'pbur_price_filter' ),
+			md5( maybe_serialize( get_option( \Tyche\PBUR\Api\Settings::OPTION_KEY ) ) ),
+			md5( maybe_serialize( $this->get_rules() ) ),
+			get_woocommerce_currency(),
+			Utils::get_current_user_role(),
+		);
+
+		$parts = apply_filters( 'pbur_price_filter_cache_key_parts', $parts );
+
+		return 'pbur_pf_' . md5( implode( '|', array_map( 'strval', $parts ) ) );
+	}
+
+	/**
+	 * Whether any rule limits its pricing to a cart quantity range.
+	 *
+	 * @return bool
+	 * @since 2.1.1
+	 */
+	private function rules_use_qty_ranges(): bool {
+		foreach ( $this->get_rules() as $rule ) {
+			foreach ( (array) ( $rule['role_pricing'] ?? array() ) as $role_data ) {
+				if ( is_array( $role_data ) && ( ! empty( $role_data['min_qty'] ) || ! empty( $role_data['max_qty'] ) ) ) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Top-level product IDs of the items in the visitor's cart.
+	 *
+	 * Cart quantity rules are matched on the parent product ID, so a variation in the
+	 * cart affects its parent's entry.
+	 *
+	 * @return int[]
+	 * @since 2.1.1
+	 */
+	private function get_cart_product_ids(): array {
+		$ids = array();
+		if ( ! WC()->cart ) {
+			return $ids;
+		}
+		foreach ( WC()->cart->get_cart() as $cart_item ) {
+			$ids[] = (int) $cart_item['product_id'];
+		}
+		return array_values( array_unique( $ids ) );
+	}
+
+	/**
+	 * Invalidate price-filter caches when per-product role price meta changes.
+	 *
+	 * @param int    $meta_id   Meta ID.
+	 * @param int    $object_id Post ID.
+	 * @param string $meta_key  Meta key.
+	 * @return void
+	 * @since 2.1.1
+	 */
+	public function maybe_bump_price_filter_cache_version( $meta_id, $object_id, $meta_key ) {
+		if ( is_string( $meta_key ) && ( 0 === strpos( $meta_key, '_alg_wc_price_by_user_role_' ) || 0 === strpos( $meta_key, '_pbur_' ) ) ) {
+			\WC_Cache_Helper::get_transient_version( 'pbur_price_filter', true );
+		}
 	}
 
 	/**
@@ -1239,7 +1493,7 @@ class Frontend {
 	 */
 	private function get_cart_qty( int $product_id ): int {
 		$cart_qty = 0;
-		if ( ! WC()->cart ) {
+		if ( self::$ignore_cart_qty || ! WC()->cart ) {
 			return $cart_qty;
 		}
 		foreach ( WC()->cart->get_cart() as $cart_item ) {

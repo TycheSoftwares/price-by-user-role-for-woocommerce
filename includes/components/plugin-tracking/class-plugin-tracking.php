@@ -233,6 +233,11 @@ class Plugin_Tracking {
 			return;
 		}
 
+		// Tracking consent is a site-owner decision: only administrators may opt in or out.
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
 		update_option( $this->plugin_short_name . '_allow_tracking', isset( $_GET[ $this->plugin_short_name . '_tracker_optin' ] ) ? 'yes' : 'no' ); // phpcs:ignore
 		$this->send_tracking_data();
 		do_action( $this->plugin_short_name . '_init_tracker_completed' );
@@ -253,6 +258,11 @@ class Plugin_Tracking {
 	 * Displays the HTML template for displaying the prompt for enabling tracking.
 	 */
 	public function display_tracker_html_template() {
+
+		// Only administrators can opt in or out, so only show them the notice.
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
 
 		$current_screen = get_current_screen();
 

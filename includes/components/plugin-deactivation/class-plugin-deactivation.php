@@ -274,6 +274,11 @@ class Plugin_Deactivation {
 			exit;
 		}
 
+		// Only share the admin email when the site owner has opted in to usage tracking.
+		$admin_email = 'yes' === get_option( $this->plugin_short_name . '_allow_tracking', '' )
+			? apply_filters( 'ts_tracker_admin_email', get_option( 'admin_email' ) )
+			: '';
+
 		wp_safe_remote_post(
 			$this->api_url,
 			array(
@@ -289,7 +294,7 @@ class Plugin_Deactivation {
 						'version'     => $this->version,
 						'plugin_slug' => isset( $_POST['plugin_short_name'] ) ? sanitize_text_field( wp_unslash( $_POST['plugin_short_name'] ) ) : '',
 						'url'         => home_url(),
-						'email'       => apply_filters( 'ts_tracker_admin_email', get_option( 'admin_email' ) ),
+						'email'       => $admin_email,
 						'plugin_name' => isset( $_POST['plugin_name'] ) ? sanitize_text_field( wp_unslash( $_POST['plugin_name'] ) ) : '',
 						'reason_id'   => isset( $_POST['reason_id'] ) ? sanitize_text_field( wp_unslash( $_POST['reason_id'] ) ) : '',
 						'reason_text' => isset( $_POST['reason_text'] ) ? sanitize_text_field( wp_unslash( $_POST['reason_text'] ) ) : '',
